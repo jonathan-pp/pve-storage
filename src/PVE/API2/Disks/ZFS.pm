@@ -537,6 +537,92 @@ __PACKAGE__->register_method({
 });
 
 __PACKAGE__->register_method({
+    name => 'replace',
+    path => '{name}/replace',
+    method => 'POST',
+    proxyto => 'node',
+    protected => 1,
+    permissions => {
+        check => ['perm', '/', ['Sys.Modify']],
+    },
+    description => "Replace a failed device in a ZFS pool.",
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            node => get_standard_option('pve-node'),
+            name => get_standard_option('pve-storage-id'),
+            'old-device' => {
+                type => 'string',
+                description => 'The name (as shown by `zpool status`) or block device path '
+                    . 'of the vdev member to replace.',
+            },
+            'new-device' => {
+                type => 'string',
+                description => 'The block device to replace the old device with.',
+            },
+        },
+    },
+    returns => { type => 'string' },
+    code => sub {
+        my ($param) = @_;
+
+        my $rpcenv = PVE::RPCEnvironment::get();
+        my $user = $rpcenv->get_user();
+
+        my $name = $param->{name};
+        my $old_dev = $param->{'old-device'};
+        my $new_dev = PVE::Diskmanage::verify_blockdev_path($param->{'new-device'});
+
+        my $pools = get_pool_data();
+        die "pool '${name}' does not exist\n" if !grep { $_->{name} eq $name } @{$pools};
+
+        PVE::Diskmanage::assert_disk_unused($new_dev);
+
+        my $code = sub {
+            PVE::Diskmanage::assert_disk_unused($new_dev);
+
+            my $is_partition = PVE::Diskmanage::is_partition($new_dev);
+
+            if ($is_partition) {
+                eval {
+                    PVE::Diskmanage::change_parttype(
+                        $new_dev,
+                        '6a898cc3-1dd2-11b2-99a6-080020736631',
+                    );
+                };
+                warn $@ if $@;
+            }
+
+            my $sysfsdev = $is_partition ? PVE::Diskmanage::get_blockdev($new_dev) : $new_dev;
+
+            $sysfsdev =~ s!^/dev/!/sys/block/!;
+            if ($is_partition) {
+                my $part = $new_dev =~ s!^/dev/!!r;
+                $sysfsdev .= "/${part}";
+            }
+
+            my $udevinfo = PVE::Diskmanage::get_udev_info($sysfsdev);
+            $new_dev = $udevinfo->{by_id_link} if defined($udevinfo->{by_id_link});
+
+            my $cmd = [$ZPOOL, 'replace', $name, $old_dev, $new_dev];
+            print "# ", join(' ', @$cmd), "\n";
+            run_command($cmd);
+
+            PVE::Diskmanage::udevadm_trigger($new_dev);
+        };
+
+        return $rpcenv->fork_worker(
+            'zfsreplace',
+            $name,
+            $user,
+            sub {
+                PVE::Diskmanage::locked_disk_action($code);
+            },
+        );
+    },
+});
+
+__PACKAGE__->register_method({
     name => 'delete',
     path => '{name}',
     method => 'DELETE',
